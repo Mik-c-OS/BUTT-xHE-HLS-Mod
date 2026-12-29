@@ -5,8 +5,8 @@
 BUTT 1.47.0 – modification “xHE/HLS Mod” for xHE-AAC (USAC), HLS/DASH and
 extended codec/container selection. Based on BUTT 1.47.0 by Daniel Noethen
 (GPL-2.0-or-later). The changes are released under **GPL-2.0-or-later** as
-well; full source code in `src\`, binary `bin\butt.exe` (1,379,878 bytes,
-SHA256 `9678F123BBD23746BFD49E59F39DD08CEF58A7D9656E0F411A7B631697FD489F`).
+well; full source code in `src\`, binary `bin\butt.exe` (1,388,795 bytes,
+SHA256 `D68BB54DAA222F52F2CC8B899CF4A22ABF3E56C76851B7B6C8E6D5136074F4AA`).
 Copyright and license texts: `COPYING`, `bin\butt.COPYING`; third-party
 components: `THIRD-PARTY.md`.
 
@@ -53,8 +53,10 @@ The release consists of three projects: **BUTT xHE/HLS Mod**, **Icecast xHE/HLS 
   FLAC (`.flac`), WAV (PCM 4–32 bit/f32 as well as IMA-ADPCM, MS-ADPCM,
   A-law, µ-law, GSM); recording scheduler (start/stop, split, sync to full
   hour).
-- **Audio/DSP:** PortAudio devices, permanent test signal (44.1/48 kHz),
-  WASAPI loopback inputs, resampler per direction, EQ, low-pass, compressor,
+- **Audio/DSP:** PortAudio devices, three built-in virtual generators
+  (`Internal Test Signal`, `Internal Ambient` – Ambiente 9.0 reference
+  synthesis, see revision history, `Internal Spectrum`), WASAPI loopback
+  inputs, resampler per direction, EQ, low-pass, compressor,
   mixer with cross-fader, VU meters.
 - **Operation:** portable configuration (`-c`), control server (TCP/UDP,
   local-only by default), reconnect, song update, log/crash logger, lock
@@ -175,3 +177,28 @@ stream or recording is active.
   playback or MSE, otherwise offers a direct link). WAV streaming options are
   marked experimental. The test build was produced on Windows x64 with MSYS2
   UCRT64.
+
+
+## Revision history
+
+### Revision 2026-12-29
+
+- WebRTC optional, Bluetooth device listing fix.
+- Three built-in virtual generators (treated like microphone inputs,
+  selectable per config): `Internal Test Signal` (engineering signal:
+  constant tones or duplicate-detection pattern with log sweep, burst
+  waves and gate cycles), `Internal Ambient` (Ambiente 9.0 reference
+  synthesis - one 42 s cycle with 10 chord blocks [boundary chain
+  3900-23800 Hz], 20-note melody, rank ladder + window groups, 3-band
+  warble ramp 1-15.3 kHz, pink-noise carpet; the right channel is the
+  time-mirrored cycle buffer; the asymmetric junction silence [cycle
+  end 4/3 s + cycle start 2/3 s, both exact digital zero] makes the
+  silence travel L -> both -> R at every cycle boundary; verified
+  tonally bit-exact against the reference WAV), `Internal Spectrum`
+  (pink bed + logarithmic sweep 40 Hz-16 kHz + pad).
+- Test matrix: 22 mounts on port 6642 at 8-320 kbps (mp3, opus, vorbis
+  and the AAC profiles LC, HE-AACv1, HE-AACv2, xHE-AAC; plus a FLAC
+  reference mount and `/t-sig` carrying the full-spectrum signal).
+- Configuration notes: all `buttrc_*` files are LF-only (the config
+  parser hangs on CRLF); every instance records with its stream
+  settings, AAC recordings as fMP4 (`.m4a`).

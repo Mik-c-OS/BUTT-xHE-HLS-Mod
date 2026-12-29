@@ -186,7 +186,12 @@ DSPEffects *recording_dsp = NULL;
 //       BUTT_TEST_TONE_R, default 440 / 660 Hz).
 // Amplitude via BUTT_TEST_AMP (default 0.25).
 #define TEST_INPUT_DEV_ID (-1000)
+#define AMBIENT_INPUT_DEV_ID (-1001)
+#define SPECTRUM_INPUT_DEV_ID (-1002)
 static int test_input_active = 0;
+/* Which virtual generator feeds the test input thread. */
+enum { TEST_GEN_TONE = 0, TEST_GEN_AMBIENT = 1, TEST_GEN_SPECTRUM = 2 };
+static int test_gen_mode = TEST_GEN_TONE;
 static int test_input_started = 0;
 static volatile int test_input_stop = 0;
 static pthread_t test_input_thread_handle;
@@ -230,6 +235,360 @@ static float test_input_rng_f(uint32_t *s)
 static double test_input_clamp01(double v)
 {
     return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
+/* ---- Virtual ambient generator: Ambiente 9.0 (2026-12-29). C port of the
+ * ---- reference synthesis behind Testsignal-Ambiente9.0-84s.wav. One cycle
+ * ---- = 42 s = 10 blocks x 4 s. The left channel is synthesized once into
+ * ---- a cycle buffer (built lazily per sample rate, ~8 MB at 48 kHz); the
+ * ---- right channel is the time-mirrored cycle (R[i] = L[cycle-1-i]),
+ * ---- exactly like the WAV file. The asymmetric junction silence
+ * ---- (cycle-end 4/3 s digital silence > cycle-start 2/3 s) makes the
+ * ---- silence travel through the stereo image at every cycle boundary:
+ * ---- 2/3 s L-mute only -> 4/3 s both mute -> 2/3 s R-mute only -> both
+ * ---- fade back in. Block 0 (tone 1): 2/3 s digital silence, 2/3 s carpet
+ * ---- fade-in (tone off), 2 s cosine tone fade-in, rest full. Blocks 1-8:
+ * ---- normal. Block 9 (last tone): 2 s cosine tone fade-out, 2/3 s carpet
+ * ---- fade-out, 4/3 s digital silence. Layers: 8-voice chord pad (10
+ * ---- chords), 20-note melody, rank ladder + window groups per block
+ * ---- boundary (3900..23800 Hz chain), 3-band warble ramp (1 kHz -> 15.3
+ * ---- kHz per cycle, pendel 66.667 Hz +-600 Hz, -42 -> -52 dB), pink-noise
+ * ---- carpet. Normalized to 0.95. The carpet RNG is an internal xorshift
+ * ---- (statistically equivalent to the reference noise bed; all tonal
+ * ---- layers are exact). */
+#define AMB90_CYCLE_SECS 42
+static float *amb90_buf = NULL;
+static uint64_t amb90_cycle_len = 0;
+static int amb90_buf_sr = 0;
+static int amb90_build_failed = 0;
+static uint64_t amb90_pos = 0;
+
+static void amb90_build(int sample_rate)
+{
+    const double sr = (double)sample_rate;
+    const double two_pi = 2.0 * 3.141592653589793;
+    const double pi = 3.141592653589793;
+    const uint64_t cycle_len = (uint64_t)sample_rate * AMB90_CYCLE_SECS;
+    float *buf = (float *)malloc((size_t)cycle_len * sizeof(float));
+    static const double chords[10][8] = {
+        {110.00, 220.00, 261.63, 329.63, 440.00, 523.25, 659.26, 880.00},
+        { 87.31, 174.61, 220.00, 261.63, 349.23, 440.00, 523.25, 698.46},
+        {130.81, 196.00, 261.63, 293.66, 329.63, 392.00, 523.25, 587.33},
+        { 98.00, 146.83, 196.00, 220.00, 246.94, 392.00, 493.88, 783.99},
+        {146.83, 220.00, 261.63, 349.23, 440.00, 523.25, 587.33, 698.46},
+        {164.81, 196.00, 246.94, 293.66, 329.63, 392.00, 493.88, 659.26},
+        { 87.31, 174.61, 220.00, 261.63, 349.23, 440.00, 523.25, 698.46},
+        {130.81, 196.00, 261.63, 293.66, 329.63, 392.00, 523.25, 587.33},
+        { 98.00, 146.83, 196.00, 220.00, 246.94, 392.00, 493.88, 783.99},
+        {164.81, 196.00, 246.94, 293.66, 329.63, 392.00, 493.88, 659.26},
+    };
+    static const double melody_up[12] = {
+        220.00, 246.94, 261.63, 293.66, 329.63, 349.23,
+        392.00, 440.00, 493.88, 523.25, 587.33, 659.26
+    };
+    double melody[20];
+    for (int k = 0; k < 12; k++) melody[k] = melody_up[k];
+    for (int k = 0; k < 8; k++) melody[12 + k] = melody_up[11 - k];
+    double bounds[10];
+    bounds[0] = 3900.0;
+    bounds[1] = 2.0 * bounds[0];
+    for (int k = 2; k < 10; k++) bounds[k] = bounds[k - 1] + 2000.0;
+    static const double ranks[13] = {1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0};
+    const double ev_atk = 0.5, ev_rel = 0.5;
+    const double step_falloff = 0.85, voice_falloff = 0.85;
+    const double st_offsets[3] = {0.0, 4000.0, 8000.0};
+    const double st_f0 = 1000.0, st_f1 = 15300.0;
+    const double st_dev = 600.0, st_rate = 200.0 / 3.0;
+    const double st_db0 = -42.0, st_db1 = -52.0;
+    double st_phi[3] = {0.0, 0.0, 0.0};
+    const double st_k = (st_f1 - st_f0) / (double)AMB90_CYCLE_SECS;
+    const double nyq_guard = sr / 2.0 - 100.0;
+    const uint64_t block = (uint64_t)sample_rate * 4;
+    const uint64_t start_silence = (uint64_t)(sr * 2.0 / 3.0 + 0.5);
+    const uint64_t carpet_fade_len = (uint64_t)(sr * 2.0 / 3.0 + 0.5);
+    const uint64_t tone_fade_len = (uint64_t)(sr * 2.0 + 0.5);
+    const uint64_t fade = (uint64_t)sample_rate * 8 / 10;
+    const uint64_t m_step = (uint64_t)sample_rate * 2;
+    const uint64_t m_fade = (uint64_t)sample_rate * 2 / 10;
+    const uint64_t fade_end = (uint64_t)(sr * 2.0 + 0.5);
+    const uint64_t silence_start_last = (uint64_t)(sr * 8.0 / 3.0 + 0.5);
+    uint32_t rng = 20261229u;
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0;
+    double peak = 1e-12;
+
+    if (buf == NULL) {
+        return;
+    }
+    for (uint64_t pos = 0; pos < cycle_len; pos++) {
+        double t = (double)pos / sr;
+        int c;
+        uint64_t off;
+        int digital_silence = 0;
+        double carpet_level = 1.0, tone_level = 1.0;
+        if (pos < block) {
+            /* Block 0 (tone 1): 2/3 s digital silence, 2/3 s carpet fade-in
+             * (tone off), 2 s cosine tone fade-in, rest full. */
+            c = 0;
+            off = pos;
+            if (off < start_silence) {
+                digital_silence = 1;
+                off = 0;
+            }
+            else if (off < start_silence + carpet_fade_len) {
+                double frac = (double)(off - start_silence) / (double)carpet_fade_len;
+                carpet_level = 0.5 - 0.5 * cos(pi * frac);
+                tone_level = 0.0;
+                off = off - start_silence;
+            }
+            else {
+                carpet_level = 1.0;
+                uint64_t tf = off - (start_silence + carpet_fade_len);
+                double frac = (double)tf / (double)tone_fade_len;
+                tone_level = frac < 1.0 ? 0.5 - 0.5 * cos(pi * frac) : 1.0;
+                off = tf;
+            }
+        }
+        else if (pos < 9 * block) {
+            /* Blocks 1-8: normal. */
+            c = (int)(pos / block);
+            off = pos % block;
+        }
+        else {
+            /* Block 9 (last tone): 2 s tone fade-out, 2/3 s carpet fade-out,
+             * 4/3 s digital silence. */
+            uint64_t off_l = pos - 9 * block;
+            c = 9;
+            off = off_l;
+            if (off_l < fade_end) {
+                carpet_level = 1.0;
+                double frac = (double)off_l / (double)fade_end;
+                tone_level = frac < 1.0 ? 0.5 + 0.5 * cos(pi * frac) : 0.0;
+                off = off_l;
+            }
+            else if (off_l < silence_start_last) {
+                uint64_t c_off = off_l - fade_end;
+                double frac = (double)c_off / (double)(silence_start_last - fade_end);
+                carpet_level = frac < 1.0 ? 0.5 + 0.5 * cos(pi * frac) : 0.0;
+                tone_level = 0.0;
+                off = 0;
+            }
+            else {
+                digital_silence = 1;
+                off = 0;
+            }
+        }
+        if (digital_silence) {
+            /* Global digital zero: every layer off, carpet included. */
+            buf[pos] = 0.0f;
+            continue;
+        }
+        double l = 0.0;
+        if (tone_level > 0.0) {
+            double block_t = (double)off / (double)block;
+            double env = 1.0;
+            if (off < fade) {
+                env = (double)off / (double)fade;
+            }
+            else if (off > block - fade) {
+                env = (double)(block - off) / (double)fade;
+            }
+            env *= tone_level;
+            const double *ch = chords[c];
+            double am_pos = (double)off / (double)block;
+            for (int k = 0; k < 8; k++) {
+                double voice = sin(two_pi * ch[k] * t);
+                double pan_l = 1.0 - (double)k / 8.0 * 0.6;
+                double v_am = 0.725 + 0.275 * sin(two_pi * (2.0 * am_pos - 0.25 - 0.04 * k));
+                l += voice * pan_l * v_am;
+            }
+            l = 0.5 * env * l / 8.0;
+            int m_idx = (int)(pos / m_step);
+            if (m_idx >= 20) m_idx = 19;
+            double m_pos_s = (double)(pos % m_step) / sr;
+            double m_env;
+            if (m_pos_s < (double)m_fade / sr) {
+                m_env = m_pos_s / ((double)m_fade / sr);
+            }
+            else if (m_pos_s > 2.0 - (double)m_fade / sr) {
+                m_env = (2.0 - m_pos_s) / ((double)m_fade / sr);
+            }
+            else {
+                m_env = 1.0;
+            }
+            if (m_env < 0.0) m_env = 0.0;
+            m_env *= tone_level;
+            double m_am = 0.725 + 0.275 * sin(two_pi * (2.0 * (double)(pos % m_step) / (double)m_step - 0.25));
+            l += 0.16 * m_env * sin(two_pi * melody[m_idx] * t) * m_am;
+            double top = bounds[c];
+            double tau = block_t * 4.0;
+            double e_env = 0.0;
+            if (tau < ev_atk) {
+                e_env = 0.5 - 0.5 * cos(pi * tau / ev_atk);
+            }
+            else if (tau > 4.0 - ev_rel) {
+                e_env = 0.5 - 0.5 * cos(pi * (4.0 - tau) / ev_rel);
+            }
+            else {
+                e_env = 1.0;
+            }
+            e_env *= tone_level;
+            if (e_env > 0.0) {
+                double ev = 0.0;
+                double top_voice = ch[7];
+                int rank = 0;
+                for (int rk = 0; rk < 13; rk++) {
+                    if (top_voice * ranks[rk] >= top) break;
+                    double amp = 0.012 * pow(step_falloff, (double)rank);
+                    for (int k = 0; k < 8; k++) {
+                        double fc = ch[k] * ranks[rk];
+                        if (fc > nyq_guard) fc = nyq_guard;
+                        ev += sin(two_pi * fc * t) * amp;
+                    }
+                    rank++;
+                }
+                double s_amp = 0.012 * pow(step_falloff, (double)rank);
+                for (int j = 0; j < 8; j++) {
+                    int b_hi = (c + j) % 10;
+                    int b_lo = (b_hi + 9) % 10;
+                    double hi = bounds[b_hi];
+                    double lo = bounds[b_lo];
+                    double j_amp = s_amp * pow(voice_falloff, (double)j);
+                    for (int k = 0; k < 8; k++) {
+                        double frac2 = (double)k / 7.0;
+                        double fc = lo * pow(hi / lo, frac2);
+                        if (fc > nyq_guard) fc = nyq_guard;
+                        ev += sin(two_pi * fc * t) * j_amp;
+                    }
+                }
+                l += e_env * ev * 0.5;
+            }
+            /* 3-band warble ramp (base +4/+8 kHz copies). */
+            {
+                double t_cyc = (double)pos / sr;
+                double st_center = st_f0 + st_k * t_cyc;
+                double st_mod = st_dev * sin(two_pi * st_rate * t);
+                double st_db = st_db0 + (st_db1 - st_db0) * (t_cyc / (double)AMB90_CYCLE_SECS);
+                double st_amp = pow(10.0, st_db / 20.0);
+                double v = 0.0;
+                for (int ci = 0; ci < 3; ci++) {
+                    double f = st_center + st_offsets[ci] + st_mod;
+                    st_phi[ci] += two_pi * f / sr;
+                    v += sin(st_phi[ci]);
+                }
+                v = v / 3.0 * st_amp * 3.0 * tone_level;
+                l += v;
+            }
+        }
+        /* Pink-noise carpet (runs except during digital silence). */
+        float white = test_input_rng_f(&rng);
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        double pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+        b6 = white * 0.115926;
+        l += pink * 0.032 * carpet_level;
+        buf[pos] = (float)l;
+        double am = fabs(l);
+        if (am > peak) peak = am;
+    }
+    double norm = 0.95 / peak;
+    for (uint64_t p = 0; p < cycle_len; p++) {
+        buf[p] = (float)((double)buf[p] * norm);
+    }
+    amb90_buf = buf;
+    amb90_cycle_len = cycle_len;
+    amb90_buf_sr = sample_rate;
+}
+
+static void test_ambient_fill(float *in, int frames, int sample_rate)
+{
+    if (!amb90_build_failed && (amb90_buf == NULL || amb90_buf_sr != sample_rate)) {
+        if (amb90_buf != NULL) {
+            free(amb90_buf);
+            amb90_buf = NULL;
+        }
+        amb90_build(sample_rate);
+        if (amb90_buf == NULL) {
+            amb90_build_failed = 1;
+        }
+        amb90_pos = 0;
+    }
+    if (amb90_buf == NULL) {
+        for (int i = 0; i < frames; i++) {
+            in[2 * i] = 0.0f;
+            in[2 * i + 1] = 0.0f;
+        }
+        return;
+    }
+    for (int i = 0; i < frames; i++) {
+        in[2 * i] = amb90_buf[amb90_pos];
+        in[2 * i + 1] = amb90_buf[amb90_cycle_len - 1 - amb90_pos];
+        amb90_pos++;
+        if (amb90_pos >= amb90_cycle_len) {
+            amb90_pos = 0;
+        }
+    }
+}
+
+/* ---- Virtual full-spectrum generator (structure of signal-600s.wav):
+ * ---- gentle pink-noise bed (Paul Kellet filter, ~-27 dBFS), phase-continuous
+ * ---- logarithmic sweep 40 Hz..16 kHz cycling every 60 s (~-34 dBFS) and the
+ * ---- ambient chord pad underneath (~-36 dBFS). Mono noise, clamped at 0.95. */
+static void test_spectrum_fill(float *in, int frames, int sample_rate)
+{
+    static const double chords[4][3] = {
+        {220.00, 261.63, 329.63},
+        {174.61, 220.00, 261.63},
+        {261.63, 329.63, 392.00},
+        {196.00, 246.94, 293.66},
+    };
+    static uint64_t n = 0;
+    static double b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0;
+    static double sweep_phase = 0.0;
+    static uint32_t rng = 20261229u;
+    const double sr = (double)sample_rate;
+    const uint64_t block = (uint64_t)sample_rate * 15;
+    const uint64_t fade = (uint64_t)sample_rate;
+    const uint64_t cycle = (uint64_t)sample_rate * 60;
+    const double two_pi = 2.0 * 3.141592653589793;
+    for (int i = 0; i < frames; i++, n++) {
+        uint64_t pos = n % cycle;
+        int c = (int)(pos / block);
+        uint64_t off = pos % block;
+        double env = 1.0;
+        if (off < fade) {
+            env = (double)off / (double)fade;
+        }
+        else if (off > block - fade) {
+            env = (double)(block - off) / (double)fade;
+        }
+        float white = test_input_rng_f(&rng);
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        double pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+        b6 = white * 0.115926;
+        double f = 40.0 * pow(16000.0 / 40.0, (double)pos / (double)cycle);
+        sweep_phase += two_pi * f / sr;
+        double sweep = 0.02 * sin(sweep_phase);
+        double t = (double)n / sr;
+        double pad_l = (sin(two_pi * chords[c][0] * t) + sin(two_pi * (chords[c][0] + 0.7) * t)) * 0.5
+                     + (sin(two_pi * chords[c][2] * t) + sin(two_pi * (chords[c][2] + 0.7) * t)) * 0.35;
+        double pad_r = (sin(two_pi * chords[c][1] * t) + sin(two_pi * (chords[c][1] + 0.7) * t)) * 0.5
+                     + (sin(two_pi * chords[c][2] * t + 0.3) + sin(two_pi * (chords[c][2] + 0.7) * t + 0.3)) * 0.35;
+        double l = 0.045 * pink * env + 0.015 * pad_l * env + sweep;
+        double r = 0.045 * pink * env + 0.015 * pad_r * env + sweep;
+        if (l > 0.95) l = 0.95; else if (l < -0.95) l = -0.95;
+        if (r > 0.95) r = 0.95; else if (r < -0.95) r = -0.95;
+        in[2 * i] = (float)l;
+        in[2 * i + 1] = (float)r;
+    }
 }
 
 static void *test_input_thread(void *arg)
@@ -330,7 +689,13 @@ static void *test_input_thread(void *arg)
     next_ns = test_input_now_ns();
 
     while (!test_input_stop) {
-        if (use_dup_pattern) {
+        if (test_gen_mode == TEST_GEN_AMBIENT) {
+            test_ambient_fill(in, frames, sample_rate);
+        }
+        else if (test_gen_mode == TEST_GEN_SPECTRUM) {
+            test_spectrum_fill(in, frames, sample_rate);
+        }
+        else if (use_dup_pattern) {
             for (int i = 0; i < frames; i++) {
                 uint64_t n = sample_pos;
                 if ((n % dup_cycle_frames) == 0) {
@@ -1038,7 +1403,10 @@ int snd_open_streams(void)
     }
 
     pa_dev_id = cfg.audio.pcm_list[cfg.audio.dev_num]->dev_id;
-    test_input_active = (pa_dev_id == TEST_INPUT_DEV_ID) ? 1 : 0;
+    test_input_active = (pa_dev_id == TEST_INPUT_DEV_ID || pa_dev_id == AMBIENT_INPUT_DEV_ID ||
+                         pa_dev_id == SPECTRUM_INPUT_DEV_ID) ? 1 : 0;
+    test_gen_mode = (pa_dev_id == AMBIENT_INPUT_DEV_ID) ? TEST_GEN_AMBIENT
+                 : (pa_dev_id == SPECTRUM_INPUT_DEV_ID) ? TEST_GEN_SPECTRUM : TEST_GEN_TONE;
 #ifdef WIN32
     loopback_input_active = (pa_dev_id <= LOOPBACK_DEV_ID_BASE && pa_dev_id > LOOPBACK_DEV_ID_BASE - MAX_LOOPBACK_DEVS) ? 1 : 0;
 #else
@@ -2082,8 +2450,7 @@ void snd_start_recording_thread(void)
         return;
     }
 
-    print_info(_("Recording to:"), 0);
-    print_info(cfg.rec.path, 0);
+    print_recording_path(cfg.rec.path);
 }
 
 void snd_stop_recording_thread(void)
@@ -3263,6 +3630,32 @@ snd_dev_t **snd_get_devices(int *dev_count)
         dev_list[dev_num]->is_asio = 0;
         dev_num++;
     }
+    /* Second and third built-in virtual generators: ambient music and the
+     * gentle full-spectrum signal (test_ambient_fill/test_spectrum_fill). */
+    {
+        const char *amb_name = "Internal Ambient (stereo) [virtual]";
+        dev_list[dev_num]->name = (char *)malloc(strlen(amb_name) + 1);
+        strcpy(dev_list[dev_num]->name, amb_name);
+        dev_list[dev_num]->dev_id = AMBIENT_INPUT_DEV_ID;
+        memcpy(dev_list[dev_num]->sr_list, sr, sizeof(sr));
+        dev_list[dev_num]->num_of_sr = sizeof(sr) / sizeof(sr[0]);
+        dev_list[dev_num]->sr_list[dev_list[dev_num]->num_of_sr] = 0;
+        dev_list[dev_num]->num_of_channels = 2;
+        dev_list[dev_num]->is_asio = 0;
+        dev_num++;
+    }
+    {
+        const char *spec_name = "Internal Spectrum (stereo) [virtual]";
+        dev_list[dev_num]->name = (char *)malloc(strlen(spec_name) + 1);
+        strcpy(dev_list[dev_num]->name, spec_name);
+        dev_list[dev_num]->dev_id = SPECTRUM_INPUT_DEV_ID;
+        memcpy(dev_list[dev_num]->sr_list, sr, sizeof(sr));
+        dev_list[dev_num]->num_of_sr = sizeof(sr) / sizeof(sr[0]);
+        dev_list[dev_num]->sr_list[dev_list[dev_num]->num_of_sr] = 0;
+        dev_list[dev_num]->num_of_channels = 2;
+        dev_list[dev_num]->is_asio = 0;
+        dev_num++;
+    }
 
     int default_dev_idx = -1;
     if (Pa_GetDefaultInputDevice() != paNoDevice) {
@@ -3310,6 +3703,25 @@ snd_dev_t **snd_get_devices(int *dev_count)
             }
         }
         // Go to the next device if this one doesn't support at least one of our samplerates
+        if (!sr_supported) {
+            /* Bluetooth hands-free microphones (HFP/HSP) usually work in mono
+             * at 8/16 kHz while WDM-KS reports more channels, so the full-
+             * channel probe above rejects every rate and the device never
+             * shows up. Retry the probe in mono; if that works, list the
+             * device with the mono channel count. */
+            PaStreamParameters mono_params = pa_params;
+            mono_params.channelCount = 1;
+            for (uint32_t j = 0; j < sizeof(sr) / sizeof(sr[0]); j++) {
+                if (Pa_IsFormatSupported(&mono_params, NULL, sr[j]) == paFormatIsSupported) {
+                    dev_list[dev_num]->sr_list[sr_count] = sr[j];
+                    sr_count++;
+                    sr_supported = 1;
+                }
+            }
+            if (sr_supported) {
+                dev_list[dev_num]->num_of_channels = 1;
+            }
+        }
         if (!sr_supported) {
             continue;
         }
@@ -3458,6 +3870,12 @@ char *snd_get_device_name(int id)
     if (id == TEST_INPUT_DEV_ID) {
         return strdup("Internal Test Signal (stereo) [virtual]");
     }
+    if (id == AMBIENT_INPUT_DEV_ID) {
+        return strdup("Internal Ambient (stereo) [virtual]");
+    }
+    if (id == SPECTRUM_INPUT_DEV_ID) {
+        return strdup("Internal Spectrum (stereo) [virtual]");
+    }
 #ifdef WIN32
     if (id <= LOOPBACK_DEV_ID_BASE && id > LOOPBACK_DEV_ID_BASE - MAX_LOOPBACK_DEVS) {
         int idx = LOOPBACK_DEV_ID_BASE - id;
@@ -3481,6 +3899,9 @@ int snd_get_number_of_channels(int id)
     const PaDeviceInfo *pa_dev_info;
 
     if (id == TEST_INPUT_DEV_ID) {
+        return 2;
+    }
+    if (id == AMBIENT_INPUT_DEV_ID || id == SPECTRUM_INPUT_DEV_ID) {
         return 2;
     }
 #ifdef WIN32
