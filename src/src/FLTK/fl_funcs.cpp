@@ -4832,37 +4832,112 @@ void write_log(const char *message, const char *path)
     pthread_mutex_unlock(&write_log_mutex);
 }
 
+/* Appends text to the log buffer and mirrors it into the parallel style
+   buffer ('A' = normal, 'B' = clickable blue underlined path). */
+static void info_append(const char *text, char style)
+{
+    fl_g->info_buffer->append(text);
+    size_t len = strlen(text);
+    if (len > 0) {
+        char *fill = (char *)malloc(len + 1);
+        if (fill != NULL) {
+            memset(fill, style, len);
+            fill[len] = '\0';
+            fl_g->info_style_buffer->append(fill);
+            free(fill);
+        }
+    }
+}
+
+/* Minute stamp, shared by print_info and print_info_path. */
+static void info_minute_stamp(struct tm *current_localtime)
+{
+    static struct tm previous_localtime;
+    char timebuf[16];
+    if ((previous_localtime.tm_min != current_localtime->tm_min) ||
+        (previous_localtime.tm_hour != current_localtime->tm_hour)) {
+        previous_localtime.tm_min = current_localtime->tm_min;
+        previous_localtime.tm_hour = current_localtime->tm_hour;
+        strftime(timebuf, sizeof(timebuf), "\n%H:%M:", current_localtime);
+        info_append(timebuf, 'A');
+    }
+}
+
+static void info_scroll_to_end(void)
+{
+    fl_g->info_output->insert_position(fl_g->info_buffer->length());
+    fl_g->info_output->show_insert_position();
+    fl_g->info_output->redraw();
+}
+
+/* Prints "<label>: <path>" as one log line; the path is styled as a blue
+   underlined link. On Windows the displayed path is normalized to
+   backslashes. A click on such a line opens the file manager (folder only,
+   never the file itself - see fl_info_display.h). */
+void print_info_path(const char *label, const char *path)
+{
+    if (cfg.main.disable_log) {
+        return;
+    }
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    char disp[2048];
+    snprintf(disp, sizeof(disp), "%s", path);
+#ifdef _WIN32
+    for (char *p = disp; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\\';
+        }
+    }
+#endif
+    char label_line[64];
+    snprintf(label_line, sizeof(label_line), "%s: ", label);
+    time_t current_time = time(NULL);
+    struct tm *current_localtime = localtime(&current_time);
+    Fl::lock();
+    info_minute_stamp(current_localtime);
+    info_append("\n", 'A');
+    info_append(label_line, 'A');
+    info_append(disp, 'B');
+    info_scroll_to_end();
+    Fl::unlock();
+}
+
+/* Startup block: where the configuration, the log file and the recording
+   folder live - all clickable. */
+void print_startup_paths(const char *cfg_path)
+{
+    print_info_path("Config file", cfg_path);
+    print_info_path("Log file", cfg.main.log_file);
+    print_info_path("Recording folder", cfg.rec.folder);
+}
+
+void print_recording_path(const char *path)
+{
+    print_info_path("Recording to", path);
+}
+
 void print_info(const char *info, int info_type)
 {
-    char timebuf[16];
-
     if (cfg.main.disable_log) {
         return;
     }
 
     time_t current_time;
     struct tm *current_localtime;
-    static struct tm previous_localtime;
 
     current_time = time(NULL);
     current_localtime = localtime(&current_time);
 
     Fl::lock();
 
-    if ((previous_localtime.tm_min != current_localtime->tm_min) || (previous_localtime.tm_hour != current_localtime->tm_hour)) {
-        previous_localtime.tm_min = current_localtime->tm_min;
-        previous_localtime.tm_hour = current_localtime->tm_hour;
-        strftime(timebuf, sizeof(timebuf), "\n%H:%M:", current_localtime);
-        fl_g->info_buffer->append(timebuf);
-    }
-
-    fl_g->info_buffer->append((const char *)"\n");
-    fl_g->info_buffer->append((const char *)info);
+    info_minute_stamp(current_localtime);
+    info_append("\n", 'A');
+    info_append(info, 'A');
 
     // always scroll to the last line
-    fl_g->info_output->insert_position(fl_g->info_buffer->length());
-    fl_g->info_output->show_insert_position();
-    fl_g->info_output->redraw();
+    info_scroll_to_end();
 
     Fl::unlock();
 

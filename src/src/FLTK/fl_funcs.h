@@ -30,6 +30,17 @@ void update_samplerates_list(void);
 void update_codec_samplerates(void);
 void update_channel_lists(void);
 void print_info(const char *info, int info_type);
+
+/* Prints the recording target as ONE clickable "Recording to: <path>" log
+   line; on Windows the path is normalized to backslashes for display.
+   A click on that line opens the file manager at the folder (not the file). */
+void print_recording_path(const char *path);
+
+/* Generic clickable path line "<label>: <path>" (blue underlined link). */
+void print_info_path(const char *label, const char *path);
+
+/* Startup log block with the config/log/recording-folder locations. */
+void print_startup_paths(const char *cfg_path);
 void write_log(const char *message, const char *path = NULL);
 void print_lcd(const char *text, int len, int home, int clear);
 void test_file_extension(void);

@@ -1335,6 +1335,11 @@ int main(int argc, char *argv[])
     fl_g = new flgui();
     fl_g->window_main->xclass("butt_FLTK");
 
+    // Startup block: config/log/recording-folder locations as clickable
+    // links. Runs after the GUI (and the style buffer) exists - read_cfg()
+    // runs BEFORE the GUI, printing there crashed on the NULL buffers.
+    print_startup_paths(cfg_path);
+
     DEBUG_LOG("Showing GUI");
     fl_g->window_main->show();
     fl_font(fl_font(), 10);

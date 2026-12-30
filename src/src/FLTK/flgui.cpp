@@ -3,6 +3,7 @@
 #include "flgui.h"
 #include "butt.h"
 #include "../../gettext.h"
+#include "fl_info_display.h"
 #ifndef gettext_noop
 #  define gettext_noop(text) text
 #endif
@@ -3248,12 +3249,12 @@ flgui::flgui() {
       label_current_listeners->labelcolor(FL_BACKGROUND2_COLOR);
       label_current_listeners->align(Fl_Align(FL_ALIGN_RIGHT|FL_ALIGN_INSIDE));
     } // Fl_Box* label_current_listeners
-    { info_output = new Fl_Text_Display(0, 212, 430, 184);
+    { info_output = new Fl_Info_Text_Display(0, 212, 430, 184);
       info_output->box(FL_EMBOSSED_BOX);
       info_output->textfont(4);
       info_output->textsize(15);
       Fl_Group::current()->resizable(info_output);
-    } // Fl_Text_Display* info_output
+    } // Fl_Info_Text_Display* info_output
     window_main->size_range(430, 300, 2400, 1500); window_main->is_main_window = true;
     window_main->end();
   } // Fl_My_Double_Window* window_main
@@ -4979,6 +4980,14 @@ flgui::flgui() {
 
   info_buffer = new Fl_Text_Buffer();
   info_output->buffer(info_buffer);
+  // Parallel style buffer: 'A' = normal text, 'B' = clickable blue
+  // underlined path (see info_append/print_info_path in fl_funcs.cpp).
+  info_style_buffer = new Fl_Text_Buffer();
+  static Fl_Text_Display::Style_Table_Entry info_style_table[] = {
+      { FL_FOREGROUND_COLOR, 4, 15, 0, FL_BACKGROUND2_COLOR },
+      { FL_DARK_BLUE, 4, 15, Fl_Text_Display::ATTR_UNDERLINE, FL_BACKGROUND2_COLOR },
+  };
+  info_output->highlight_data(info_style_buffer, info_style_table, 2, 'A', NULL, 0);
   info_output->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
   //window_cfg->size(window_cfg->w(), 380);

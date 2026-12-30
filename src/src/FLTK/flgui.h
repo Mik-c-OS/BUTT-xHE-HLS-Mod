@@ -218,6 +218,7 @@ class flgui {
 public:
   bool info_visible;
   Fl_Text_Buffer *info_buffer;
+  Fl_Text_Buffer *info_style_buffer;
   flgui();
   Fl_My_Double_Window *window_main;
 private:

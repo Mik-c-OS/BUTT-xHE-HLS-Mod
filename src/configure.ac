@@ -158,15 +158,19 @@ case "${host_os}" in
         # Instead define HAVE_LIBFDK_AAC manually, so butt runs with and without the dll
         CPPFLAGS="$CPPFLAGS -DHAVE_LIBFDK_AAC"
 
-        AS_IF([test "x$client_only" != "xyes"], 
+        # WebRTC support is optional: only checked (and HAVE_LIBDATACHANNEL
+        # defined for webrtc.cpp) when explicitly enabled with --enable-webrtc.
+        AS_IF([test "x$enable_webrtc" = "xyes"],
         [
-            AC_CHECK_LIB([datachannel], [rtcCreatePeerConnection], [],
+            AC_CHECK_LIB([datachannel], [rtcCreatePeerConnection],
+                [AC_DEFINE([HAVE_LIBDATACHANNEL], [1], [libdatachannel available])],
 	        [AC_MSG_ERROR([**** Could not find datachannel      ****])])
         ])
 
         # Windows system libraries used by wav_mux.cpp (ACM: acmStreamOpen etc.)
         # and port_audio.cpp (KSDATAFORMAT_SUBTYPE_PCM/_IEEE_FLOAT from ksuser).
-        LIBS="$LIBS -lmsacm32 -lksuser"
+        # fl_info_display.h opens the file manager via ShellExecute (path click).
+        LIBS="$LIBS -lmsacm32 -lksuser -lshell32"
 	;;
     darwin*)
         build_mac=yes

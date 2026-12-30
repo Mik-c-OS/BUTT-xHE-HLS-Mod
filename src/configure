@@ -9550,7 +9550,9 @@ printf "%s\n" "$as_me: Windows detected" >&6;}
         # Instead define HAVE_LIBFDK_AAC manually, so butt runs with and without the dll
         CPPFLAGS="$CPPFLAGS -DHAVE_LIBFDK_AAC"
 
-        if test "x$client_only" != "xyes"
+        # WebRTC support is optional: only checked (and HAVE_LIBDATACHANNEL
+        # defined for webrtc.cpp) when explicitly enabled with --enable-webrtc.
+        if test "x$enable_webrtc" = "xyes"
 then :
 
             { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for rtcCreatePeerConnection in -ldatachannel" >&5
@@ -9596,9 +9598,8 @@ fi
 printf "%s\n" "$ac_cv_lib_datachannel_rtcCreatePeerConnection" >&6; }
 if test "x$ac_cv_lib_datachannel_rtcCreatePeerConnection" = xyes
 then :
-  printf "%s\n" "#define HAVE_LIBDATACHANNEL 1" >>confdefs.h
 
-  LIBS="-ldatachannel $LIBS"
+printf "%s\n" "#define HAVE_LIBDATACHANNEL 1" >>confdefs.h
 
 else $as_nop
   as_fn_error $? "**** Could not find datachannel      ****" "$LINENO" 5
@@ -9609,7 +9610,8 @@ fi
 
         # Windows system libraries used by wav_mux.cpp (ACM: acmStreamOpen etc.)
         # and port_audio.cpp (KSDATAFORMAT_SUBTYPE_PCM/_IEEE_FLOAT from ksuser).
-        LIBS="$LIBS -lmsacm32 -lksuser"
+        # fl_info_display.h opens the file manager via ShellExecute (path click).
+        LIBS="$LIBS -lmsacm32 -lksuser -lshell32"
 	;;
     darwin*)
         build_mac=yes
