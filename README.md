@@ -184,6 +184,10 @@ stream or recording is active.
 ### Revision 2026-12-29
 
 - WebRTC optional, Bluetooth device listing fix.
+- Log panel: `Recording to:` and the startup config/recording-folder paths
+  are printed as single clickable blue-underlined lines (backslash-normalized
+  on Windows); clicking such a line opens the containing folder in the file
+  manager (`Fl_Info_Text_Display`, `fl_info_display.h`).
 - Three built-in virtual generators (treated like microphone inputs,
   selectable per config): `Internal Test Signal` (engineering signal:
   constant tones or duplicate-detection pattern with log sweep, burst
